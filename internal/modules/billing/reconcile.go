@@ -1,0 +1,77 @@
+package billing
+
+import (
+	"context"
+	"log/slog"
+
+	"github.com/aasumitro/stratum/internal/contracts/events"
+)
+
+// ReconcileOverdueSubscriptions is an hourly safety net for the two one-shot
+// messages a period boundary depends on.
+//
+// The end of a subscription: expireIfDue's only trigger is the
+// SubscriptionCheck scheduled at period/trial end; if that one message is lost
+// or misrouted, the subscription stays live past its paid period. This
+// re-enqueues the check for every subscription past its end date and every one
+// in grace that is due to leave it, so HandleSubscriptionCheck runs again
+// (idempotently).
+//
+// A scheduled downgrade or add-on decrease rides on one apply-scheduled
+// message. Once it dead-letters, only the next renewal payment queues it again,
+// a full period later, and until then the owner keeps the higher plan at the
+// lower price and cannot change, extend or undo anything. This re-enqueues
+// every due schedule (listDueSchedules), backed off by markScheduleResent;
+// applyScheduledAtBoundary re-checks it under the row lock, so a duplicate does
+// nothing. Writing, clearing, applying or moving the schedule resets the
+// backoff. The dead-letter queue gauge surfaces a stuck schedule either way.
+//
+// A missed renewal reminder or auto-invoice is not backfilled: a missed
+// reminder is cosmetic, and a missed auto-invoice resolves to "the
+// subscription lapses unpaid", which this sweep then expires. Fire-and-forget,
+// matching the worker's other hourly jobs: an enqueue failure is logged, never
+// propagated.
+func (m *Module) ReconcileOverdueSubscriptions(ctx context.Context) {
+	m.svc.reconcileOverdueSubscriptions(ctx)
+}
+
+func (s *service) reconcileOverdueSubscriptions(ctx context.Context) {
+	overdue, err := s.repo.listOverdueSubscriptions(ctx, s.pool)
+	if err != nil {
+		slog.Error("billing.reconcileOverdueSubscriptions: list overdue subscriptions failed", "error", err)
+	}
+	for _, sub := range overdue {
+		// expireIfDue re-checks the live end under its row lock, so a message
+		// for a period that has just moved on is a no-op. Each Enqueue is its
+		// own implicitly-committed insert on the pool (no ambient transaction
+		// here) — one failure doesn't hold up the rest.
+		if err := s.enqueueEvent(ctx, events.RoutingKeySubscriptionCheck, sub.SubjectID, events.SubscriptionCheck{
+			SubscriptionID: sub.ID,
+			SubjectType:    sub.SubjectType,
+			SubjectID:      sub.SubjectID,
+			ExpectedEnd:    sub.ExpectedEnd,
+			IsTrial:        sub.IsTrial,
+		}); err != nil {
+			slog.Error("billing.reconcileOverdueSubscriptions: enqueue SubscriptionCheck failed",
+				"subscription_id", sub.ID, "error", err)
+		}
+	}
+
+	due, err := s.repo.listDueSchedules(ctx, s.pool)
+	if err != nil {
+		slog.Error("billing.reconcileOverdueSubscriptions: list due schedules failed", "error", err)
+		return
+	}
+	for _, sub := range due {
+		if err := s.enqueueApplyScheduled(ctx, &sub); err != nil {
+			slog.Error("billing.reconcileOverdueSubscriptions: enqueue apply-scheduled failed",
+				"subscription_id", sub.ID, "error", err)
+			continue
+		}
+		// Unrecorded, the next tick re-sends one hour later as before.
+		if err := s.repo.markScheduleResent(ctx, s.pool, sub.ID, *sub.ScheduledEffectiveAt); err != nil {
+			slog.Error("billing.reconcileOverdueSubscriptions: record apply-scheduled re-send failed",
+				"subscription_id", sub.ID, "error", err)
+		}
+	}
+}

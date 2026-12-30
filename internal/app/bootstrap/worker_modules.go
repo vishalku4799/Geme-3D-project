@@ -1,0 +1,104 @@
+package bootstrap
+
+import (
+	"log/slog"
+
+	"github.com/aasumitro/stratum/internal/modules/account"
+	"github.com/aasumitro/stratum/internal/modules/billing"
+	"github.com/aasumitro/stratum/internal/modules/notification"
+	"github.com/aasumitro/stratum/internal/modules/organization"
+	"github.com/aasumitro/stratum/internal/modules/reference"
+	"github.com/aasumitro/stratum/internal/platform/mailer"
+	"github.com/aasumitro/stratum/internal/platform/outbox"
+	"github.com/aasumitro/stratum/internal/platform/storage"
+)
+
+// WorkerModules holds every domain module the worker binary consumes
+// events for. It wires fewer setters than APIModules: the worker serves no
+// HTTP, so it never wires SetCacheInvalidator or the organization/reference
+// catalog-reader setters (nothing worker-side needs plan/feature/addon data
+// through another module). A setter that a worker-only code path uses must
+// still be wired here: this struct is what the worker constructs, so
+// anything missing is nil in the worker, whatever APIModules does.
+//
+// storageClient is wired: HandleOrganizationDeleted purges a deleted
+// organization's logo with it.
+//
+// The other optional setters (billing reader/writer, user reader,
+// organization commander) are wired although no worker consumer reaches
+// their code paths yet. Each path is nil-guarded and fails open, so an
+// unwired setter degrades silently; wiring them keeps the graph honest.
+type WorkerModules struct {
+	Organization *organization.Module
+	Account      *account.Module
+	Reference    *reference.Module
+	Billing      *billing.Module
+	Notification *notification.Module
+	// OutboxRelay delivers messaging.outbox rows to the broker — not a
+	// domain module (it consumes no events, owns no schema other modules
+	// touch), but worker-scoped infrastructure driven by RunWorker's own
+	// ticker alongside the module consumers above.
+	OutboxRelay *outbox.Relay
+}
+
+// NewWorkerModules constructs and cross-wires every module the worker
+// consumes events for. storageClient may be nil (Storage.URL unconfigured,
+// same convention as NewAPIModules) — organization.SetStorageClient is
+// nil-safe either way.
+func NewWorkerModules(infra *Infra, storageClient *storage.Client) *WorkerModules {
+	cfg := infra.Cfg
+
+	refMod := reference.New(infra.Pool)
+	organizationMod := organization.New(infra.Pool, cfg.WebhookSecretEncryptionKey,
+		cfg.WebhookSecretEncryptionKeyPrevious, cfg.WebhookSecretEncryptionKeyVersion)
+	accountMod := account.New(infra.Pool, cfg.Auth.AdminURL,
+		cfg.Auth.ServiceRoleKey, nil, storageClient, "", cfg.Auth.AccessTokenMaxTTL)
+	if cfg.Storage.URL != "" && !accountMod.HasStorage() {
+		slog.Warn("account module: storage configured but client not wired; GDPR avatar deletion will no-op")
+	}
+	billingMod := billing.New(
+		infra.Pool,
+		billing.ProviderConfig{
+			StripeAPIKey:        cfg.Stripe.APIKey,
+			StripeWebhookSecret: cfg.Stripe.WebhookSecret,
+			StripeSuccessURL:    cfg.Stripe.SuccessURL,
+			StripeCancelURL:     cfg.Stripe.CancelURL,
+			XenditAPIKey:        cfg.Xendit.APIKey,
+			XenditCallbackToken: cfg.Xendit.CallbackToken,
+			XenditAllowedCIDRs:  cfg.Xendit.AllowedCIDRs,
+		},
+		refMod, organizationMod,
+		nil, // cmd/worker never serves webhooks; s.webhookPool is never referenced on this instance
+	)
+	mailClient := mailer.New(cfg.SMTP)
+	notifMod := notification.New(infra.Pool, mailClient,
+		organizationMod, accountMod, cfg.AppURL, infra.Redis)
+
+	accountMod.SetOrganizationWriter(organizationMod)
+	accountMod.SetNotificationWriter(notifMod)
+	accountMod.SetBillingWriter(billingMod)
+	accountMod.SetOrganizationReader(organizationMod)
+	accountMod.SetNotificationReader(notifMod)
+	// provisionSubscription's trial-eligibility check runs only here (the
+	// organization-created consumer) — without this, every organization
+	// would silently look like the owner's first (always trial-eligible).
+	billingMod.SetOrganizationReader(organizationMod)
+	billingMod.SetUserReader(accountMod)
+	billingMod.SetOrganizationCommander(organizationMod)
+	organizationMod.SetBillingReader(billingMod)
+	organizationMod.SetBillingWriter(billingMod)
+	organizationMod.MustBeWired()
+	organizationMod.SetUserReader(accountMod)
+	organizationMod.SetStorageClient(storageClient)
+
+	accountMod.MustBeWired()
+
+	return &WorkerModules{
+		Organization: organizationMod,
+		Account:      accountMod,
+		Reference:    refMod,
+		Billing:      billingMod,
+		Notification: notifMod,
+		OutboxRelay:  outbox.NewRelay(infra.Pool, infra.MQPublisher),
+	}
+}

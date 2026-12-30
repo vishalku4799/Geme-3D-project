@@ -1,0 +1,52 @@
+import { createFileRoute, redirect } from "@tanstack/react-router"
+import { getFn } from "@/lib/api/query"
+import { API } from "@/lib/api/path"
+import { queryKeys } from "@/lib/api/keys"
+import { isRefusal } from "@/lib/api/error"
+import type { UserProfile } from "@/types/account"
+import { needsMfaChallenge } from "@/lib/auth/mfa"
+import { ProtectedLayout } from "@/components/layout/protected-layout"
+import { NotFoundPage } from "@/components/shared/not-found-page"
+import { RouteErrorBoundary } from "@/components/shared/route-error-boundary"
+
+export const Route = createFileRoute("/_protected")({
+  beforeLoad: async ({ context }) => {
+    if (!context.auth.session) {
+      const dest = location.pathname + (location.search ?? "")
+      if (dest !== "/" && dest !== "/login")
+        localStorage.setItem("post_login_redirect", dest)
+      throw redirect({ to: "/login" })
+    }
+
+    if (await needsMfaChallenge()) throw redirect({ to: "/mfa-challenge" })
+
+    let onboarded = false
+    try {
+      const res = await context.queryClient.ensureQueryData({
+        queryKey: queryKeys.account.me(),
+        queryFn: getFn<UserProfile>(API.me()),
+        staleTime: 30_000,
+      })
+      const profile = res.data
+      onboarded = !!(
+        profile?.full_name &&
+        profile?.preferences?.onboarding_completed === true
+      )
+    } catch (err) {
+      // Only a refusal (404 no profile yet, 401) means onboarding. An outage
+      // or a server error says nothing about the profile: show the real
+      // problem instead of silently dropping them into onboarding.
+      if (!isRefusal(err)) throw err
+    }
+
+    if (!onboarded) {
+      const dest = location.pathname + (location.search ?? "")
+      if (dest !== "/" && dest !== "/onboarding" && dest !== "/organizations")
+        localStorage.setItem("post_login_redirect", dest)
+      throw redirect({ to: "/onboarding" })
+    }
+  },
+  component: ProtectedLayout,
+  notFoundComponent: NotFoundPage,
+  errorComponent: RouteErrorBoundary,
+})

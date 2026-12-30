@@ -1,0 +1,50 @@
+# Binaries
+bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Database dumps from make db-backup
+backups/
+
+# Environment
+.env
+.env.local
+.env.*.local
+# staging stack — real secrets and the operator's licensed GeoIP db, never committed
+# (deploy/.env.staging.example IS tracked)
+deploy/.env.staging
+deploy/secrets/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Go
+vendor/
+*.test
+*.out
+coverage.txt
+coverage.out
+tests.log
+vuln.log
+
+# Temp
+tmp/
+
+# GeoIP database (internal/platform/geoip/GEOIP_DB_PATH) — a real
+# GeoLite2-Country.mmdb requires your own MaxMind account/license key
+# (see .env.example) and its license restricts redistribution, so it's
+# never committed. internal/platform/geoip/testdata/'s .mmdb is MaxMind's
+# own public test fixture (not real geolocation data) and stays tracked.
+*.mmdb
+!internal/platform/geoip/testdata/*.mmdb
